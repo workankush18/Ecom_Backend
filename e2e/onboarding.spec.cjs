@@ -1,0 +1,61 @@
+const { test, expect } = require('@playwright/test');
+const { spawn } = require('node:child_process');
+const net = require('node:net');
+const { randomBytes } = require('node:crypto');
+const mongoose = require('mongoose');
+const bcrypt = require('bcryptjs');
+const dbName = `pahadora_browser_test_${randomBytes(8).toString('hex')}`;
+const uri = `mongodb://127.0.0.1:27018/${dbName}?replicaSet=rs0&directConnection=true`;
+const password = randomBytes(18).toString('base64url');
+const email = `admin-${randomBytes(5).toString('hex')}@example.test`;
+const vendorEmail = `vendor-${randomBytes(5).toString('hex')}@example.test`;
+let backend;
+test.beforeAll(async () => {
+  await new Promise((resolve,reject) => { const probe=net.createServer(); probe.once('error',()=>reject(new Error('Port 4000 must be free before this test'))); probe.listen(4000,'127.0.0.1',()=>probe.close(resolve)); });
+  await mongoose.connect(uri);
+  const { UserSchema } = require('../dist/auth/models');
+  const users = mongoose.model('User', UserSchema);
+  await users.create({ email, passwordHash: await bcrypt.hash(password,12), role:'admin' });
+  backend = spawn(process.execPath, ['dist/main.js'], { env: { ...process.env, NODE_ENV:'test', PORT:'4000', MONGODB_URI:uri, JWT_ACCESS_SECRET:randomBytes(48).toString('hex'), CORS_ALLOWED_ORIGINS:'http://localhost:3000,http://localhost:3001,http://localhost:3002', PAYMENT_PROVIDER:'disabled', SHIPPING_PROVIDER:'disabled' }, stdio:'ignore' });
+  let ready = false;
+  for(let i=0;i<100;i++){try{const response=await fetch('http://127.0.0.1:4000/api/v1/health');if(response.ok){ready=true;break;}}catch{}await new Promise(resolve=>setTimeout(resolve,200));}
+  if(!ready || backend.exitCode!==null) throw new Error('Test backend did not start on port 4000; ensure the port is free');
+});
+test.afterAll(async () => {
+  if(backend && backend.exitCode===null) {backend.kill('SIGTERM');await new Promise(resolve=>backend.once('exit',resolve));}
+  if(mongoose.connection.name===dbName && /^pahadora_browser_test_[a-f0-9]{16}$/.test(dbName)) await mongoose.connection.dropDatabase();
+  await mongoose.disconnect();
+});
+test('vendor submits application and admin approves it', async ({ browser }, info) => {
+  const vendor = await browser.newPage({ viewport:{width:390,height:844} });
+  await vendor.goto('http://localhost:3002');
+  await vendor.getByRole('button',{name:'New here? Apply to become a vendor'}).click();
+  await vendor.getByLabel('Business name').fill('Fictional browser test maker');
+  await vendor.getByLabel('Email').fill(vendorEmail);
+  await vendor.getByLabel('Password').fill(password);
+  await vendor.getByRole('button',{name:'Submit application'}).click();
+  await expect(vendor.getByRole('status')).toContainText('Application submitted');
+  await vendor.getByLabel('Password').fill(password);
+  await vendor.getByRole('button',{name:'Sign in'}).click();
+  await expect(vendor.getByText('Status: submitted')).toBeVisible();
+  await vendor.screenshot({path:info.outputPath('vendor-mobile.png'),fullPage:true});
+  const admin = await browser.newPage({viewport:{width:1440,height:900}});
+  await admin.goto('http://localhost:3001');
+  await admin.getByLabel('Email').fill(email);
+  await admin.getByLabel('Password').fill(password);
+  await admin.getByRole('button',{name:'Sign in'}).click();
+  const row = admin.locator('article').filter({hasText:'Fictional browser test maker'});
+  await expect(row).toBeVisible();
+  await row.getByRole('button',{name:'Approve'}).click();
+  await expect(row).toContainText('approved');
+  await admin.screenshot({path:info.outputPath('admin-desktop.png'),fullPage:true});
+  await vendor.getByRole('button',{name:'Sign out'}).click();
+  await vendor.getByLabel('Password').fill(password);
+  await vendor.getByRole('button',{name:'Sign in'}).click();
+  await expect(vendor.getByText('Status: approved')).toBeVisible();
+  const website = await browser.newPage({viewport:{width:390,height:844}});
+  await website.goto('http://localhost:3000');
+  await expect(website.getByRole('heading',{level:1})).toContainText('From the mountains');
+  await website.screenshot({path:info.outputPath('website-mobile.png'),fullPage:true});
+  await Promise.all([vendor.close(),admin.close(),website.close()]);
+});

@@ -1,0 +1,2 @@
+const { defineConfig } = require('@playwright/test');
+module.exports = defineConfig({ testDir: './e2e', workers: 1, timeout: 60000, use: { headless: true, launchOptions: process.env.PLAYWRIGHT_CHROMIUM_PATH ? { executablePath: process.env.PLAYWRIGHT_CHROMIUM_PATH } : {}, screenshot: 'only-on-failure', trace: 'retain-on-failure' }, reporter: [['list'], ['html', { outputFolder: 'playwright-report', open: 'never' }]] });
