@@ -1,4 +1,4 @@
-import { Body, CanActivate, ConflictException, Controller, ExecutionContext, ForbiddenException, Get, Inject, Injectable, Module, Param, Patch, Post, Req, UseGuards } from '@nestjs/common';
+import { Body, CanActivate, ConflictException, Controller, ExecutionContext, ForbiddenException, Get, Inject, Injectable, Module, NotFoundException, Param, Patch, Post, Req, UseGuards } from '@nestjs/common';
 import { InjectConnection, InjectModel, MongooseModule, Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
 import { Throttle } from '@nestjs/throttler';
 import { IsEmail, IsString, MaxLength, MinLength } from 'class-validator';
@@ -8,12 +8,12 @@ import { AuthGuard, AuthModule, Principal } from './auth/auth';
 import { User, UserSchema } from './auth/models';
 
 @Schema({ timestamps: true })
-class VendorApplication {
+export class VendorApplication {
   @Prop({ type: MongoSchema.Types.ObjectId, required: true, ref: User.name, unique: true, index: true }) userId!: Types.ObjectId;
   @Prop({ required: true, maxlength: 120 }) businessName!: string;
   @Prop({ required: true, enum: ['SUBMITTED', 'APPROVED', 'REJECTED'], default: 'SUBMITTED', index: true }) status!: string;
 }
-const VendorApplicationSchema = SchemaFactory.createForClass(VendorApplication);
+export const VendorApplicationSchema = SchemaFactory.createForClass(VendorApplication);
 class ApplyDto {
   @IsEmail() @MaxLength(254) email!: string;
   @IsString() @MinLength(12) @MaxLength(72) password!: string;
@@ -21,7 +21,7 @@ class ApplyDto {
 }
 type AuthenticatedRequest = { user: Principal };
 @Injectable()
-class AdminGuard implements CanActivate {
+export class AdminGuard implements CanActivate {
   canActivate(context: ExecutionContext) {
     const request = context.switchToHttp().getRequest<AuthenticatedRequest>();
     if (request.user?.role !== 'admin') throw new ForbiddenException('Administrator access required');
@@ -54,8 +54,29 @@ class VendorService {
     return { businessName: application.businessName, status: application.status };
   }
   async list() {
-    const applications = await this.applications.find().sort({ createdAt: -1 }).limit(100).lean().exec();
-    return applications.map(item => ({ id: item._id.toString(), businessName: item.businessName, status: item.status }));
+    return this.applications.aggregate([
+      { $sort: { createdAt: -1 } },
+      { $limit: 100 },
+      { $lookup: { from: 'users', localField: 'userId', foreignField: '_id', as: 'account' } },
+      { $unwind: '$account' },
+      { $project: { _id: 0, id: { $toString: '$_id' }, businessName: 1, status: 1, email: '$account.email' } },
+    ]).exec();
+  }
+  async listVendors() {
+    // Aggregate only the public operational fields needed by administrators; never return password hashes.
+    return this.applications.aggregate([
+      { $match: { status: 'APPROVED' } },
+      { $sort: { createdAt: -1 } },
+      { $limit: 100 },
+      { $lookup: { from: 'users', localField: 'userId', foreignField: '_id', as: 'account' } },
+      { $unwind: '$account' },
+      { $lookup: { from: 'products', let: { vendorId: '$userId' }, pipeline: [{ $match: { $expr: { $eq: ['$vendorId', '$$vendorId'] } } }, { $count: 'value' }], as: 'catalogue' } },
+      { $project: { _id: 0, id: { $toString: '$userId' }, businessName: 1, email: '$account.email', suspended: '$account.suspended', productCount: { $ifNull: [{ $arrayElemAt: ['$catalogue.value', 0] }, 0] } } },
+    ]).exec();
+  }
+  developmentTarget() {
+    if (process.env.NODE_ENV !== 'development') throw new NotFoundException();
+    return { environment: 'development', host: this.connection.host, port: this.connection.port, database: this.connection.name };
   }
   async decide(id: string, status: 'APPROVED' | 'REJECTED') {
     if (!Types.ObjectId.isValid(id)) throw new ConflictException('Invalid application');
@@ -78,5 +99,12 @@ class AdminVendorController {
   @Patch(':id/approve') approve(@Param('id') id: string) { return this.vendors.decide(id, 'APPROVED'); }
   @Patch(':id/reject') reject(@Param('id') id: string) { return this.vendors.decide(id, 'REJECTED'); }
 }
-@Module({ imports: [AuthModule, MongooseModule.forFeature([{ name: User.name, schema: UserSchema }, { name: VendorApplication.name, schema: VendorApplicationSchema }])], controllers: [VendorController, AdminVendorController], providers: [VendorService, AdminGuard] })
+@Controller('admin/vendors')
+@UseGuards(AuthGuard, AdminGuard)
+class AdminVendorManagementController {
+  constructor(@Inject(VendorService) private vendors: VendorService) {}
+  @Get() list() { return this.vendors.listVendors(); }
+  @Get('development-target') developmentTarget() { return this.vendors.developmentTarget(); }
+}
+@Module({ imports: [AuthModule, MongooseModule.forFeature([{ name: User.name, schema: UserSchema }, { name: VendorApplication.name, schema: VendorApplicationSchema }])], controllers: [VendorController, AdminVendorController, AdminVendorManagementController], providers: [VendorService, AdminGuard] })
 export class VendorsModule {}
