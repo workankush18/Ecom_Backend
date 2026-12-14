@@ -1,12 +1,13 @@
 import { BadRequestException, Body, ConflictException, Controller, ForbiddenException, Get, Inject, Injectable, Module, NotFoundException, Param, Patch, Post, Query, Req, UseGuards } from '@nestjs/common';
 import { InjectConnection, InjectModel, MongooseModule, Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
-import { ArrayMaxSize, ArrayMinSize, IsArray, IsBoolean, IsInt, IsMongoId, IsOptional, IsString, Matches, Max, MaxLength, Min, MinLength, ValidateNested } from 'class-validator';
+import { ArrayMaxSize, ArrayMinSize, IsArray, IsBoolean, IsInt, IsMongoId, IsOptional, IsString, Matches, Max, MaxLength, Min, MinLength, ValidateNested, ValidateIf } from 'class-validator';
 import { Type } from 'class-transformer';
 import { randomBytes } from 'node:crypto';
 import { Connection, Model, Schema as MongoSchema, Types } from 'mongoose';
 import { AuthGuard, AuthModule, Principal } from './auth/auth';
 import { AdminGuard, VendorApplication, VendorApplicationSchema } from './vendors';
 import { Category, CategorySchema } from './categories';
+import { Media, MediaSchema } from './media';
 
 @Schema({ _id: false })
 class ProductRevision {
@@ -49,6 +50,9 @@ class CreateProductDto {
   @IsOptional() @IsString() @MaxLength(160) @Matches(/^\/images\/demo\/[a-z0-9-]+\.png$/) imageUrl?: string;
   @IsOptional() @IsBoolean() saveAsDraft?: boolean;
 }
+class ProductMediaDto {
+  @ValidateIf((_object, value) => value !== null) @IsMongoId() mediaId!: string | null;
+}
 class CartItemDto {
   @IsString() @MaxLength(100) @Matches(/^[a-z0-9-]+$/) slug!: string;
   @IsInt() @Min(1) @Max(1000) quantity!: number;
@@ -67,7 +71,7 @@ function displayDescription(description: string) {
 }
 @Injectable()
 class CatalogueService {
-  constructor(@InjectConnection() private readonly connection: Connection, @InjectModel(Product.name) private readonly products: Model<Product>, @InjectModel(VendorApplication.name) private readonly applications: Model<VendorApplication>, @InjectModel(ProductReviewAudit.name) private readonly reviews: Model<ProductReviewAudit>, @InjectModel(Category.name) private readonly categories: Model<Category>) {}
+  constructor(@InjectConnection() private readonly connection: Connection, @InjectModel(Product.name) private readonly products: Model<Product>, @InjectModel(VendorApplication.name) private readonly applications: Model<VendorApplication>, @InjectModel(ProductReviewAudit.name) private readonly reviews: Model<ProductReviewAudit>, @InjectModel(Category.name) private readonly categories: Model<Category>, @InjectModel(Media.name) private readonly media: Model<Media>) {}
   private publicProduct(product: Product) {
     const { slug, name, description, pricePaise, vendorName, imageUrl, stock, categoryId } = product;
     return { slug, name, description: displayDescription(description), pricePaise, vendorName, imageUrl, categoryId: categoryId?.toString(), stock: stock ?? 0 };
@@ -153,6 +157,18 @@ class CatalogueService {
       truncated: products.length > limit,
     };
   }
+  async setMedia(id: string, dto: ProductMediaDto) {
+    if (!Types.ObjectId.isValid(id)) throw new NotFoundException('Product not found');
+    let imageUrl: string | undefined;
+    if (dto.mediaId) {
+      const item = await this.media.findOne({ _id: dto.mediaId, folder: 'products', isPublic: true, mime: { $in: ['image/jpeg', 'image/png', 'image/gif', 'image/webp'] } }).lean().exec();
+      if (!item) throw new BadRequestException('Select an uploaded product image');
+      imageUrl = `/api/v1/media/${item._id.toString()}`;
+    }
+    const product = await this.products.findByIdAndUpdate(id, imageUrl ? { $set: { imageUrl } } : { $unset: { imageUrl: 1 } }, { new: true }).lean().exec();
+    if (!product) throw new NotFoundException('Product not found');
+    return { id: product._id.toString(), imageUrl: product.imageUrl ?? null };
+  }
   async decide(id: string, approve: boolean, actor: Principal) {
     if (!Types.ObjectId.isValid(id)) throw new NotFoundException('Product not found');
     const session = await this.connection.startSession();
@@ -201,8 +217,9 @@ class AdminProductsController {
   constructor(@Inject(CatalogueService) private catalogue: CatalogueService) {}
   @Get() list() { return this.catalogue.reviewList(); }
   @Get('all') all() { return this.catalogue.adminList(); }
+  @Patch(':id/media') setMedia(@Param('id') id: string, @Body() dto: ProductMediaDto) { return this.catalogue.setMedia(id, dto); }
   @Patch(':id/approve') approve(@Param('id') id: string, @Req() req: AuthenticatedRequest) { return this.catalogue.decide(id, true, req.user); }
   @Patch(':id/reject') reject(@Param('id') id: string, @Req() req: AuthenticatedRequest) { return this.catalogue.decide(id, false, req.user); }
 }
-@Module({ imports: [AuthModule, MongooseModule.forFeature([{ name: Product.name, schema: ProductSchema }, { name: VendorApplication.name, schema: VendorApplicationSchema }, { name: ProductReviewAudit.name, schema: ProductReviewAuditSchema }, { name: Category.name, schema: CategorySchema }])], controllers: [CatalogueController, CartController, VendorProductsController, AdminProductsController], providers: [CatalogueService, AdminGuard] })
+@Module({ imports: [AuthModule, MongooseModule.forFeature([{ name: Product.name, schema: ProductSchema }, { name: VendorApplication.name, schema: VendorApplicationSchema }, { name: ProductReviewAudit.name, schema: ProductReviewAuditSchema }, { name: Category.name, schema: CategorySchema }, { name: Media.name, schema: MediaSchema }])], controllers: [CatalogueController, CartController, VendorProductsController, AdminProductsController], providers: [CatalogueService, AdminGuard] })
 export class CatalogueModule {}

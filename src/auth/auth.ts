@@ -8,14 +8,15 @@ import { Model, Types } from 'mongoose';
 import { CredentialsDto, TokenDto } from './dto';
 import { Session, SessionSchema, User, UserSchema, UserRole } from './models';
 import { readConfig } from '../config';
+import { EmailModule, EmailService } from '../email';
 
 const hashToken = (token: string) => createHash('sha256').update(token).digest('hex');
 const dummyHash = hashSync(randomBytes(32).toString('hex'), 12);
 const TTL = 30 * 24 * 60 * 60 * 1000;
-export type Principal = { id: string; email: string; role: UserRole; sessionId: string };
+export type Principal = { id: string; email?: string; role: UserRole; sessionId: string };
 @Injectable()
 export class AuthService {
-  constructor(@InjectModel(User.name) private users: Model<User>, @InjectModel(Session.name) private sessions: Model<Session>, @Inject(JwtService) private jwt: JwtService) {}
+  constructor(@InjectModel(User.name) private users: Model<User>, @InjectModel(Session.name) private sessions: Model<Session>, @Inject(JwtService) private jwt: JwtService, @Inject(EmailService) private email: EmailService) {}
   private validatePassword(password: string) {
     if (Buffer.byteLength(password, 'utf8') > 72) throw new BadRequestException('Password must be at most 72 UTF-8 bytes');
   }
@@ -24,7 +25,9 @@ export class AuthService {
     const passwordHash = await hash(dto.password, 12);
     try {
       const user = await this.users.create({ email: dto.email.trim().toLowerCase(), passwordHash, role: 'customer' });
-      return this.createSession(user._id, user.email, user.role);
+      const session = await this.createSession(user._id, user.email, user.role);
+      if (user.email) void this.email.welcome(user.email);
+      return session;
     } catch (error) {
       if (typeof error === 'object' && error !== null && 'code' in error && error.code === 11000) throw new ConflictException('Unable to register account');
       throw error;
@@ -37,12 +40,12 @@ export class AuthService {
     if (!user || !valid || user.suspended) throw new UnauthorizedException('Invalid credentials');
     return this.createSession(user._id, user.email, user.role);
   }
-  private async createSession(userId: Types.ObjectId, email: string, role: UserRole) {
+  async createSession(userId: Types.ObjectId, email: string | undefined, role: UserRole) {
     const secret = randomBytes(32).toString('base64url');
     const session = await this.sessions.create({ userId, refreshHash: hashToken(secret), expiresAt: new Date(Date.now() + TTL) });
     return this.tokens(userId.toString(), session._id.toString(), secret, email, role);
   }
-  private async tokens(userId: string, sessionId: string, secret: string, email: string, role: UserRole) {
+  private async tokens(userId: string, sessionId: string, secret: string, email: string | undefined, role: UserRole) {
     const accessToken = await this.jwt.signAsync({ sub: userId, sid: sessionId }, { expiresIn: '15m' });
     return { accessToken, refreshToken: `${sessionId}.${secret}`, tokenType: 'Bearer', expiresIn: 900, user: { id: userId, email, role } };
   }
@@ -96,7 +99,7 @@ class AuthController {
 }
 
 @Module({
-  imports: [MongooseModule.forFeature([{ name: User.name, schema: UserSchema }, { name: Session.name, schema: SessionSchema }]), JwtModule.register({ secret: readConfig().JWT_ACCESS_SECRET })],
+  imports: [EmailModule, MongooseModule.forFeature([{ name: User.name, schema: UserSchema }, { name: Session.name, schema: SessionSchema }]), JwtModule.register({ secret: readConfig().JWT_ACCESS_SECRET })],
   controllers: [AuthController], providers: [AuthService, AuthGuard], exports: [AuthService, AuthGuard],
 })
 export class AuthModule {}

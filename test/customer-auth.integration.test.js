@@ -1,0 +1,31 @@
+const {randomBytes}=require('node:crypto');
+const {NestFactory}=require('@nestjs/core');
+const {ValidationPipe}=require('@nestjs/common');
+const {getConnectionToken}=require('@nestjs/mongoose');
+const request=require('supertest');
+const {getStorageToken}=require('@nestjs/throttler');
+jest.setTimeout(30000);
+let app,api,challenges;const dbName=`pahadora_test_${randomBytes(8).toString('hex')}`;
+beforeAll(async()=>{Object.assign(process.env,{NODE_ENV:'test',MONGODB_URI:`mongodb://127.0.0.1:27018/${dbName}?replicaSet=rs0&directConnection=true`,JWT_ACCESS_SECRET:randomBytes(48).toString('hex'),CORS_ALLOWED_ORIGINS:'http://localhost:3000',OTP_PROVIDER:'mock',OTP_STATIC_CODE:'123456',OTP_RESEND_INTERVAL_SECONDS:'30',OTP_MAX_ATTEMPTS:'5'});const {AppModule}=require('../dist/app.module');app=await NestFactory.create(AppModule,{logger:false});app.setGlobalPrefix('api/v1');app.useGlobalPipes(new ValidationPipe({whitelist:true,forbidNonWhitelisted:true,transform:true}));await app.init();const connection=app.get(getConnectionToken());await connection.model('User').init();await connection.model('OtpChallenge').init();challenges=connection.model('OtpChallenge');api=request(app.getHttpServer());});
+afterEach(()=>app.get(getStorageToken()).onApplicationShutdown());
+afterAll(async()=>{if(!app)return;const connection=app.get(getConnectionToken());if(connection.name===dbName&&/^pahadora_test_[a-f0-9]{16}$/.test(dbName))await connection.dropDatabase();await app.close();});
+const phone={country:'IN',phone:'9876543210'};const requestOtp=p=>api.post('/api/v1/auth/customer/request-otp').send(p);const verify=(p,code='123456')=>api.post('/api/v1/auth/customer/verify-otp').send({...p,code});
+test('validates Indian and international numbers',async()=>{await requestOtp({country:'IN',phone:'123'}).expect(400);await requestOtp({country:'US',phone:'2025550123'}).expect(201);await requestOtp({country:'US',phone:'9876543210'}).expect(400);});
+test('registration without email, resend, verification, replay, login and session',async()=>{const sent=await requestOtp(phone).expect(201);expect(JSON.stringify(sent.body)).not.toContain('123456');await requestOtp(phone).expect(400);await verify(phone,'000000').expect(401);const proof=await verify(phone).expect(201);expect(proof.body.registered).toBe(false);await verify(phone).expect(401);const body={profileToken:proof.body.profileToken,fullName:'Test Customer',termsAccepted:true,marketingConsent:false,preferredLanguage:'en'};await api.post('/api/v1/auth/customer/complete-profile').send({...body,termsAccepted:false}).expect(400);const registered=await api.post('/api/v1/auth/customer/complete-profile').send(body).expect(201);await api.post('/api/v1/auth/customer/complete-profile').send(body).expect(401);const refreshed=await api.post('/api/v1/auth/refresh').send({refreshToken:registered.body.refreshToken}).expect(201);await api.post('/api/v1/auth/refresh').send({refreshToken:registered.body.refreshToken}).expect(401);await api.post('/api/v1/auth/logout').set('Authorization',`Bearer ${refreshed.body.accessToken}`).expect(201);await challenges.updateOne({phone:'+919876543210'},{$set:{sentAt:new Date(0)}});await requestOtp(phone).expect(201);const login=await verify(phone).expect(201);expect(login.body.registered).toBe(true);expect(login.body.user.id).toBe(registered.body.user.id);expect(await app.get(getConnectionToken()).model('User').countDocuments({phone:'+919876543210'})).toBe(1);});
+test('attempt limits and expired codes',async()=>{const p={country:'IN',phone:'9876543211'};await requestOtp(p).expect(201);for(let i=0;i<5;i++)await verify(p,'000000').expect(401);await verify(p).expect(401);const expired={country:'IN',phone:'9876543212'};await requestOtp(expired).expect(201);await challenges.updateOne({phone:'+919876543212'},{$set:{expiresAt:new Date(0)}});await verify(expired).expect(401);});
+test('registration with email and duplicate email rejection',async()=>{const p={country:'IN',phone:'9876543213'};await requestOtp(p).expect(201);const proof=(await verify(p).expect(201)).body.profileToken;await api.post('/api/v1/auth/customer/complete-profile').send({profileToken:proof,fullName:'Another Customer',email:'customer@example.test',termsAccepted:true,marketingConsent:true,preferredLanguage:'hi'}).expect(201);const p2={country:'IN',phone:'9876543214'};await requestOtp(p2).expect(201);const proof2=(await verify(p2).expect(201)).body.profileToken;await api.post('/api/v1/auth/customer/complete-profile').send({profileToken:proof2,fullName:'Another Customer',email:'customer@example.test',termsAccepted:true,marketingConsent:false,preferredLanguage:'en'}).expect(409);});
+test('refuses the mock provider in production',()=>{const {readConfig}=require('../dist/config');expect(()=>readConfig({...process.env,NODE_ENV:'production'})).toThrow();});
+
+test('rate limits repeated OTP requests',async()=>{for(let i=0;i<5;i++)await requestOtp({country:'IN',phone:'123'}).expect(400);await requestOtp({country:'IN',phone:'123'}).expect(429);});
+test('an existing email customer can link only a verified unclaimed phone',async()=>{
+  const existing=(await api.post('/api/v1/auth/register').send({email:'legacy@example.test',password:'a-secure-test-password'}).expect(201)).body;
+  const p={country:'IN',phone:'9876543220'};
+  await requestOtp(p).expect(201);
+  await api.post('/api/v1/auth/customer/verify-link-otp').send({...p,code:'123456'}).expect(401);
+  const proof=await api.post('/api/v1/auth/customer/verify-link-otp').set('Authorization',`Bearer ${existing.accessToken}`).send({...p,code:'123456'}).expect(201);
+  await api.post('/api/v1/auth/customer/link-phone').set('Authorization',`Bearer ${existing.accessToken}`).send({profileToken:proof.body.profileToken}).expect(201);
+  await api.post('/api/v1/auth/customer/link-phone').set('Authorization',`Bearer ${existing.accessToken}`).send({profileToken:proof.body.profileToken}).expect(401);
+  await challenges.updateOne({phone:'+919876543220'},{$set:{sentAt:new Date(0)}});
+  await requestOtp(p).expect(201);
+  const login=await verify(p).expect(201);expect(login.body.user.id).toBe(existing.user.id);
+});

@@ -4,7 +4,9 @@ import { CatalogueModule } from './catalogue';
 import { CategoriesModule } from './categories';
 import { readConfig } from './config';
 import { AuthModule } from './auth/auth';
+import { CustomerAuthModule } from './auth/customer';
 import { VendorsModule } from './vendors';
+import { MediaModule } from './media';
 import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
 import { APP_GUARD } from '@nestjs/core';
 
@@ -13,7 +15,7 @@ class HealthController {
   @Get() health() { return { status: 'ok' }; }
 }
 @Module({
-  imports: [MongooseModule.forRoot(readConfig().MONGODB_URI, { serverSelectionTimeoutMS: 5000 }), CatalogueModule, CategoriesModule, AuthModule, VendorsModule, ThrottlerModule.forRoot([{ ttl: 60000, limit: 100 }])],
+  imports: [MongooseModule.forRoot(readConfig().MONGODB_URI, { serverSelectionTimeoutMS: 5000 }), CatalogueModule, CategoriesModule, AuthModule, CustomerAuthModule, VendorsModule, MediaModule, ThrottlerModule.forRoot([{ ttl: 60000, limit: 100 }])],
   controllers: [HealthController],
   providers: [{ provide: APP_GUARD, useClass: ThrottlerGuard }],
 })
