@@ -9,8 +9,6 @@
     "typecheck": "tsc --noEmit",
     "lint": "tsc --noEmit",
     "test": "tsc -p tsconfig.json && jest --runInBand",
-    "seed:admin": "tsc -p tsconfig.json && node --env-file=.env dist/seed-admin.js",
-    "seed:demo": "node --env-file=.env scripts/seed-marketplace-via-api.cjs",
     "test:e2e": "tsc -p tsconfig.json && playwright test"
   },
   "dependencies": {

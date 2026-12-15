@@ -37,14 +37,16 @@ test('restricts uploads and validates file contents', async () => {
   await api.post('/api/v1/admin/media?folder=../bad').set('Authorization', `Bearer ${token}`).attach('files', png, { filename: 'a.png', contentType: 'image/png' }).expect(400);
 });
 test('uploads multiple files and assigns, serves and removes a product image', async () => {
-  const response = await api.post('/api/v1/admin/media?folder=products').set('Authorization', `Bearer ${token}`).attach('files', png, { filename: 'a.png', contentType: 'image/png' }).attach('files', png, { filename: 'b.png', contentType: 'image/png' }).expect(201);
+  const response = await api.post('/api/v1/admin/media?folder=products&illustration=true').set('Authorization', `Bearer ${token}`).attach('files', png, { filename: 'a.png', contentType: 'image/png' }).attach('files', png, { filename: 'b.png', contentType: 'image/png' }).expect(201);
   expect(response.body).toHaveLength(2); expect(response.body[0].key).not.toBe(response.body[1].key);
   const id = response.body[0].id;
-  await api.get(`/api/v1/media/${id}`).expect(200).expect('Content-Type', /image\/png/);
+  await api.get(`/api/v1/media/${id}`).expect(200).expect('Content-Type', /image\/png/).expect('Cross-Origin-Resource-Policy', 'cross-origin');
   await api.patch(`/api/v1/admin/products/${productId}/media`).send({ mediaId: id }).expect(401);
   await api.patch(`/api/v1/admin/products/${productId}/media`).set('Authorization', `Bearer ${token}`).send({}).expect(400);
   await api.patch(`/api/v1/admin/products/${productId}/media`).set('Authorization', `Bearer ${token}`).send({ mediaId: id }).expect(200);
-  expect((await api.get('/api/v1/products/test-product').expect(200)).body.imageUrl).toBe(`/api/v1/media/${id}`);
+  const product = (await api.get('/api/v1/products/test-product').expect(200)).body;
+  expect(product.imageUrl).toBe(`/api/v1/media/${id}`);
+  expect(product.imageIsIllustration).toBe(true);
   await api.patch(`/api/v1/admin/products/${productId}/media`).set('Authorization', `Bearer ${token}`).send({ mediaId: null }).expect(200);
   expect((await api.get('/api/v1/products/test-product').expect(200)).body.imageUrl).toBeUndefined();
 });

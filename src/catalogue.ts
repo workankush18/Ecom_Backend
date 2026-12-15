@@ -28,6 +28,7 @@ class Product {
   @Prop({ min: 0, default: 0 }) stock!: number;
   @Prop({ enum: ['DRAFT', 'PENDING_APPROVAL', 'PUBLISHED', 'REJECTED'], index: true }) status?: string;
   @Prop() imageUrl?: string;
+  @Prop({ default: false }) imageIsIllustration?: boolean;
   @Prop() demoReference?: string;
   @Prop({ type: MongoSchema.Types.ObjectId, ref: 'Category', index: true }) categoryId?: Types.ObjectId;
   @Prop({ default: false, index: true }) published!: boolean;
@@ -73,8 +74,8 @@ function displayDescription(description: string) {
 class CatalogueService {
   constructor(@InjectConnection() private readonly connection: Connection, @InjectModel(Product.name) private readonly products: Model<Product>, @InjectModel(VendorApplication.name) private readonly applications: Model<VendorApplication>, @InjectModel(ProductReviewAudit.name) private readonly reviews: Model<ProductReviewAudit>, @InjectModel(Category.name) private readonly categories: Model<Category>, @InjectModel(Media.name) private readonly media: Model<Media>) {}
   private publicProduct(product: Product) {
-    const { slug, name, description, pricePaise, vendorName, imageUrl, stock, categoryId } = product;
-    return { slug, name, description: displayDescription(description), pricePaise, vendorName, imageUrl, categoryId: categoryId?.toString(), stock: stock ?? 0 };
+    const { slug, name, description, pricePaise, vendorName, imageUrl, imageIsIllustration, stock, categoryId } = product;
+    return { slug, name, description: displayDescription(description), pricePaise, vendorName, imageUrl, imageIsIllustration: imageIsIllustration ?? false, categoryId: categoryId?.toString(), stock: stock ?? 0 };
   }
   async list(categoryId?: string) {
     if (categoryId && !Types.ObjectId.isValid(categoryId)) throw new BadRequestException('Invalid category');
@@ -160,12 +161,14 @@ class CatalogueService {
   async setMedia(id: string, dto: ProductMediaDto) {
     if (!Types.ObjectId.isValid(id)) throw new NotFoundException('Product not found');
     let imageUrl: string | undefined;
+    let imageIsIllustration = false;
     if (dto.mediaId) {
       const item = await this.media.findOne({ _id: dto.mediaId, folder: 'products', isPublic: true, mime: { $in: ['image/jpeg', 'image/png', 'image/gif', 'image/webp'] } }).lean().exec();
       if (!item) throw new BadRequestException('Select an uploaded product image');
       imageUrl = `/api/v1/media/${item._id.toString()}`;
+      imageIsIllustration = item.isIllustration ?? false;
     }
-    const product = await this.products.findByIdAndUpdate(id, imageUrl ? { $set: { imageUrl } } : { $unset: { imageUrl: 1 } }, { new: true }).lean().exec();
+    const product = await this.products.findByIdAndUpdate(id, imageUrl ? { $set: { imageUrl, imageIsIllustration } } : { $unset: { imageUrl: 1, imageIsIllustration: 1 } }, { new: true }).lean().exec();
     if (!product) throw new NotFoundException('Product not found');
     return { id: product._id.toString(), imageUrl: product.imageUrl ?? null };
   }

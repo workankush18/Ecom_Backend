@@ -33,6 +33,7 @@ export class Media {
   @Prop({ required: true }) mime!: string;
   @Prop({ required: true }) size!: number;
   @Prop({ required: true }) isPublic!: boolean;
+  @Prop({ default: false }) isIllustration!: boolean;
 }
 export const MediaSchema = SchemaFactory.createForClass(Media);
 @Injectable()
@@ -41,8 +42,9 @@ class MediaService {
   private readonly s3 = this.config.AWS_REGION && this.config.AWS_ACCESS_KEY_ID && this.config.AWS_SECRET_ACCESS_KEY ? new S3Client({ region: this.config.AWS_REGION, credentials: { accessKeyId: this.config.AWS_ACCESS_KEY_ID, secretAccessKey: this.config.AWS_SECRET_ACCESS_KEY } }) : undefined;
   constructor(@InjectModel(Media.name) private readonly media: Model<Media>) {}
   private storage() { if (!this.s3 || !this.config.AWS_S3_BUCKET) throw new ServiceUnavailableException('Media storage is not configured'); return { client: this.s3, bucket: this.config.AWS_S3_BUCKET }; }
-  private describe(row: Media & { _id: Types.ObjectId }) { const id = row._id.toString(); return { id, key: row.key, folder: row.folder, mime: row.mime, size: row.size, isPublic: row.isPublic, url: row.isPublic ? `/api/v1/media/${id}` : `/api/v1/admin/media/${id}/download` }; }
-  async upload(folder: string, files: Upload[]) {
+  private describe(row: Media & { _id: Types.ObjectId }) { const id = row._id.toString(); return { id, key: row.key, folder: row.folder, mime: row.mime, size: row.size, isPublic: row.isPublic, isIllustration: row.isIllustration ?? false, url: row.isPublic ? `/api/v1/media/${id}` : `/api/v1/admin/media/${id}/download` }; }
+  async upload(folder: string, files: Upload[], illustration?: string) {
+    if (illustration !== undefined && illustration !== 'true' && illustration !== 'false') throw new BadRequestException('Invalid illustration flag');
     if (!folders.includes(folder as Folder)) throw new BadRequestException('Invalid media folder');
     if (!files?.length || files.length > 10) throw new BadRequestException('Choose between 1 and 10 files');
     const types = files.map(fileType);
@@ -54,7 +56,7 @@ class MediaService {
       // Documents and profiles are always private. PDF files are never publicly served.
       const isPublic = !['profiles', 'documents'].includes(folder) && type.mime !== 'application/pdf';
       await client.send(new PutObjectCommand({ Bucket: bucket, Key: key, Body: file.buffer, ContentType: type.mime }));
-      try { results.push(this.describe(await this.media.create({ key, folder, mime: type.mime, size: file.buffer.length, isPublic }))); }
+      try { results.push(this.describe(await this.media.create({ key, folder, mime: type.mime, size: file.buffer.length, isPublic, isIllustration: illustration === 'true' }))); }
       catch (error) { await client.send(new DeleteObjectCommand({ Bucket: bucket, Key: key })).catch(() => undefined); throw error; }
     }
     return results;
@@ -74,14 +76,14 @@ type ResponseHeaders = { setHeader(name: string, value: string): void };
 @Controller('media')
 class PublicMediaController {
   constructor(@Inject(MediaService) private media: MediaService) {}
-  @Get(':id') async get(@Param('id') id: string, @Res({ passthrough: true }) response: ResponseHeaders) { const { item, body } = await this.media.get(id, true); response.setHeader('Content-Type', item.mime); response.setHeader('X-Content-Type-Options', 'nosniff'); return new StreamableFile(body); }
+  @Get(':id') async get(@Param('id') id: string, @Res({ passthrough: true }) response: ResponseHeaders) { const { item, body } = await this.media.get(id, true); response.setHeader('Content-Type', item.mime); response.setHeader('X-Content-Type-Options', 'nosniff'); response.setHeader('Cross-Origin-Resource-Policy', 'cross-origin'); return new StreamableFile(body); }
 }
 @Controller('admin/media')
 @UseGuards(AuthGuard, AdminGuard)
 class AdminMediaController {
   constructor(@Inject(MediaService) private media: MediaService) {}
   @Get() list() { return this.media.list(); }
-  @Post() @UseInterceptors(FilesInterceptor('files', 10, { limits: { fileSize: maxSize, files: 10 } })) upload(@Query('folder') folder: string, @UploadedFiles() files: Upload[]) { return this.media.upload(folder, files); }
+  @Post() @UseInterceptors(FilesInterceptor('files', 10, { limits: { fileSize: maxSize, files: 10 } })) upload(@Query('folder') folder: string, @Query('illustration') illustration: string | undefined, @UploadedFiles() files: Upload[]) { return this.media.upload(folder, files, illustration); }
   @Get(':id/download') async download(@Param('id') id: string, @Res({ passthrough: true }) response: ResponseHeaders) { const { item, body } = await this.media.get(id, false); response.setHeader('Content-Type', item.mime); response.setHeader('Content-Disposition', 'attachment'); response.setHeader('X-Content-Type-Options', 'nosniff'); return new StreamableFile(body); }
 }
 @Module({ imports: [AuthModule, MongooseModule.forFeature([{ name: Media.name, schema: MediaSchema }])], controllers: [PublicMediaController, AdminMediaController], providers: [MediaService, AdminGuard] })
