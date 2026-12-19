@@ -16,6 +16,7 @@ beforeAll(async () => {
   process.env.MONGODB_URI = `mongodb://127.0.0.1:27018/${dbName}?replicaSet=rs0&directConnection=true`;
   process.env.JWT_ACCESS_SECRET = randomBytes(48).toString('hex');
   process.env.CORS_ALLOWED_ORIGINS = 'http://localhost:3000';
+  process.env.OTP_PROVIDER = 'mock'; process.env.OTP_STATIC_CODE = '123456'; process.env.EMAIL_VERIFICATION_TEST_CODE = '654321';
   const { AppModule } = require('../dist/app.module');
   app = await NestFactory.create(AppModule, { logger: false });
   app.setGlobalPrefix('api/v1');
@@ -57,7 +58,17 @@ test('revokes access and refresh tokens on logout', async () => {
 
 test('vendor application is private to the vendor and review requires an admin', async () => {
   const vendorEmail = `vendor-${randomBytes(5).toString('hex')}@example.test`;
-  await request(app.getHttpServer()).post('/api/v1/vendor/applications').send({ email: vendorEmail, password, businessName: 'Fictional test studio' }).expect(201);
+  const vendorDetails = { email: vendorEmail, password, businessName: 'Fictional test studio', phone: '9876543210', code: '123456', emailCode: '654321' };
+  await request(app.getHttpServer()).post('/api/v1/vendor/applications').send({ email: vendorEmail, password, businessName: 'Fictional test studio' }).expect(400);
+  await request(app.getHttpServer()).post('/api/v1/vendor/applications').send(vendorDetails).expect(401);
+  await request(app.getHttpServer()).post('/api/v1/vendor/request-phone-code').send({ phone: '123' }).expect(400);
+  await request(app.getHttpServer()).post('/api/v1/vendor/request-phone-code').send({ phone: vendorDetails.phone }).expect(201);
+  await request(app.getHttpServer()).post('/api/v1/vendor/request-email-code').send({ email: vendorEmail }).expect(201);
+  await request(app.getHttpServer()).post('/api/v1/vendor/applications').send({ ...vendorDetails, code: '000000' }).expect(401);
+  await request(app.getHttpServer()).post('/api/v1/vendor/applications').send(vendorDetails).expect(201);
+  await request(app.getHttpServer()).post('/api/v1/vendor/applications').send(vendorDetails).expect(401);
+  const storedVendor = await app.get(getConnectionToken()).model('User').findOne({ email: vendorEmail }).lean();
+  expect(storedVendor).toMatchObject({ phone: '+919876543210', phoneVerified: true, countryCode: '+91', emailVerified: true });
   const vendor = await request(app.getHttpServer()).post('/api/v1/auth/login').send({ email: vendorEmail, password }).expect(201);
   expect(vendor.body.user.role).toBe('vendor');
   const token = vendor.body.accessToken;

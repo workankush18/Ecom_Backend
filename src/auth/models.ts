@@ -5,6 +5,8 @@ export type UserRole = 'customer' | 'vendor' | 'admin';
 @Schema({ timestamps: true })
 export class User {
   @Prop({ lowercase: true, trim: true }) email?: string;
+  @Prop({ default: false }) emailVerified!: boolean;
+  @Prop() emailVerifiedAt?: Date;
   @Prop({ select: false }) passwordHash?: string;
   @Prop({ trim: true }) fullName?: string;
   @Prop() phone?: string;
@@ -41,5 +43,8 @@ export class Session {
   @Prop({ required: true, select: false }) refreshHash!: string;
   @Prop({ required: true, index: { expires: 0 } }) expiresAt!: Date;
   @Prop({ default: false }) revoked!: boolean;
+  @Prop({ type: MongooseSchema.Types.ObjectId, ref: User.name }) impersonatedBy?: Types.ObjectId;
+  @Prop({ type: MongooseSchema.Types.ObjectId, ref: 'Session' }) impersonatorSessionId?: Types.ObjectId;
+  @Prop({ enum: ['customer', 'vendor'] }) impersonatedRole?: 'customer' | 'vendor';
 }
 export const SessionSchema = SchemaFactory.createForClass(Session);

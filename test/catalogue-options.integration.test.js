@@ -14,6 +14,7 @@ beforeAll(async () => {
   process.env.MONGODB_URI = `mongodb://127.0.0.1:27018/${dbName}?replicaSet=rs0&directConnection=true`;
   process.env.JWT_ACCESS_SECRET = randomBytes(48).toString('hex');
   process.env.CORS_ALLOWED_ORIGINS = 'http://localhost:3000';
+  process.env.OTP_PROVIDER = 'mock'; process.env.OTP_STATIC_CODE = '123456'; process.env.EMAIL_VERIFICATION_TEST_CODE = '654321';
   const { AppModule } = require('../dist/app.module');
   app = await NestFactory.create(AppModule, { logger: false });
   app.setGlobalPrefix('api/v1');
@@ -40,9 +41,18 @@ test('categories, illustrative images and drafts obey validation, review and ven
 
   const emailA = `maker-a-${randomBytes(5).toString('hex')}@example.test`;
   const emailB = `maker-b-${randomBytes(5).toString('hex')}@example.test`;
-  await api.post('/api/v1/vendor/applications').send({ email: emailA, password, businessName: 'Test Candle Maker' }).expect(201);
-  await api.post('/api/v1/vendor/applications').send({ email: emailA.toUpperCase(), password, businessName: 'Duplicate Maker' }).expect(409);
-  await api.post('/api/v1/vendor/applications').send({ email: emailB, password, businessName: 'Test Wool Maker' }).expect(201);
+  const phoneA = '9876543210', phoneB = '9876543211', duplicatePhone = '9876543212';
+  await api.post('/api/v1/vendor/request-phone-code').send({ phone: phoneA }).expect(201);
+  await api.post('/api/v1/vendor/request-email-code').send({ email: emailA }).expect(201);
+  await api.post('/api/v1/vendor/applications').send({ email: emailA, password, businessName: 'Test Candle Maker', phone: phoneA, code: '123456', emailCode: '654321' }).expect(201);
+  await api.post('/api/v1/vendor/request-phone-code').send({ phone: duplicatePhone }).expect(201);
+  await app.get(getConnectionToken()).model('VendorEmailChallenge').updateOne({ email: emailA }, { $set: { sentAt: new Date(0) } });
+  await api.post('/api/v1/vendor/request-email-code').send({ email: emailA }).expect(201);
+  await api.post('/api/v1/vendor/applications').send({ email: emailA.toUpperCase(), password, businessName: 'Duplicate Maker', phone: duplicatePhone, code: '123456', emailCode: '654321' }).expect(409);
+  expect((await app.get(getConnectionToken()).model('VendorEmailChallenge').findOne({ email: emailA }).lean()).used).toBe(false);
+  await api.post('/api/v1/vendor/request-phone-code').send({ phone: phoneB }).expect(201);
+  await api.post('/api/v1/vendor/request-email-code').send({ email: emailB }).expect(201);
+  await api.post('/api/v1/vendor/applications').send({ email: emailB, password, businessName: 'Test Wool Maker', phone: phoneB, code: '123456', emailCode: '654321' }).expect(201);
   const vendorA = `Bearer ${(await api.post('/api/v1/auth/login').send({ email: emailA, password }).expect(201)).body.accessToken}`;
   const vendorB = `Bearer ${(await api.post('/api/v1/auth/login').send({ email: emailB, password }).expect(201)).body.accessToken}`;
   const demoReference = '[marketplace-seed:abcdef123456:42]';
@@ -80,7 +90,7 @@ test('categories, illustrative images and drafts obey validation, review and ven
   expect((await api.get('/api/v1/vendor/products').set('Authorization', vendorB).expect(200)).body).toEqual([]);
   const revisionFields = { name: product.name, description: 'Fictional test product', pricePaise: product.pricePaise, stock: product.stock };
   await api.patch(`/api/v1/vendor/products/${draft.id}`).set('Authorization', vendorB).send(revisionFields).expect(404);
-  await api.patch(`/api/v1/vendor/products/${draft.id}`).set('Authorization', vendorA).send({ ...revisionFields, categoryId: secondCategory.id }).expect(400);
+  await api.patch(`/api/v1/vendor/products/${draft.id}`).set('Authorization', vendorA).send({ ...revisionFields, categoryId: 'aaaaaaaaaaaaaaaaaaaaaaaa' }).expect(400);
   await api.patch(`/api/v1/vendor/products/${draft.id}`).set('Authorization', vendorA).send({ ...revisionFields, imageUrl: '/images/demo/wool.png' }).expect(400);
 
   const revised = { ...revisionFields, name: 'Revised illustrative candle', saveAsDraft: false };
@@ -138,10 +148,26 @@ test('categories, illustrative images and drafts obey validation, review and ven
   const remainingReview = (await api.get('/api/v1/admin/products').set('Authorization', adminAuth).expect(200)).body;
   expect(remainingReview.map(item => item.id)).toEqual([pending.id]);
 
+  // Legacy media-only listings still need a reviewable gallery. An explicit
+  // empty gallery in a pending revision must continue to mean "remove photos".
+  const legacyImageId = randomBytes(12).toString('hex');
+  const productModel = app.get(getConnectionToken()).model('Product');
+  await productModel.updateOne({ _id: pending.id }, { $unset: { images: 1 }, $set: { imageUrl: `/api/v1/media/${legacyImageId}`, imageIsIllustration: true } });
+  const legacyReview = (await api.get('/api/v1/admin/products').set('Authorization', adminAuth).expect(200)).body.find(item => item.id === pending.id);
+  expect(legacyReview.images).toEqual([{ id: legacyImageId, isIllustration: true }]);
+  await productModel.updateOne({ _id: pending.id }, { $set: { status: 'PUBLISHED', published: true, pendingRevision: { id: randomBytes(12).toString('hex'), name: pending.name, description: 'Pending revision', pricePaise: 49900, images: [] } } });
+  const emptyRevision = (await api.get('/api/v1/admin/products').set('Authorization', adminAuth).expect(200)).body.find(item => item.id === pending.id);
+  expect(emptyRevision).toMatchObject({ isRevision: true, images: [] });
+
   // Populate only the isolated test database to verify the endpoint advertises its cap.
   const fixtures = Array.from({ length: 101 }, (_, index) => ({ slug: `cap-fixture-${index}`, name: `Fixture ${index}`, description: 'Isolated test fixture', pricePaise: 100, stock: 1, vendorName: 'Fixture vendor', status: 'DRAFT', published: false }));
   await app.get(getConnectionToken()).model('Product').insertMany(fixtures);
   const capped = (await api.get('/api/v1/admin/products/all').set('Authorization', adminAuth).expect(200)).body;
   expect(capped).toMatchObject({ limit: 100, truncated: true });
   expect(capped.items).toHaveLength(100);
+  expect(capped.nextCursor).toMatch(/^[a-f0-9]{24}$/);
+  const older = (await api.get(`/api/v1/admin/products/all?before=${capped.nextCursor}`).set('Authorization', adminAuth).expect(200)).body;
+  expect(older.items.length).toBeGreaterThan(0);
+  expect(older.items.some(item => capped.items.some(first => first.id === item.id))).toBe(false);
+  await api.get('/api/v1/admin/products/all?before=invalid').set('Authorization', adminAuth).expect(400);
 });

@@ -13,7 +13,8 @@ import { EmailModule, EmailService } from '../email';
 const hashToken = (token: string) => createHash('sha256').update(token).digest('hex');
 const dummyHash = hashSync(randomBytes(32).toString('hex'), 12);
 const TTL = 30 * 24 * 60 * 60 * 1000;
-export type Principal = { id: string; email?: string; role: UserRole; sessionId: string };
+export type Principal = { id: string; email?: string; role: UserRole; sessionId: string; impersonatedBy?: string; impersonatorSessionId?: string };
+type Impersonation = { adminId: Types.ObjectId; adminSessionId: Types.ObjectId; role: 'customer' | 'vendor' };
 @Injectable()
 export class AuthService {
   constructor(@InjectModel(User.name) private users: Model<User>, @InjectModel(Session.name) private sessions: Model<Session>, @Inject(JwtService) private jwt: JwtService, @Inject(EmailService) private email: EmailService) {}
@@ -40,14 +41,23 @@ export class AuthService {
     if (!user || !valid || user.suspended) throw new UnauthorizedException('Invalid credentials');
     return this.createSession(user._id, user.email, user.role);
   }
-  async createSession(userId: Types.ObjectId, email: string | undefined, role: UserRole) {
+  async createSession(userId: Types.ObjectId, email: string | undefined, role: UserRole, impersonation?: Impersonation) {
     const secret = randomBytes(32).toString('base64url');
-    const session = await this.sessions.create({ userId, refreshHash: hashToken(secret), expiresAt: new Date(Date.now() + TTL) });
-    return this.tokens(userId.toString(), session._id.toString(), secret, email, role);
+    const session = await this.sessions.create({ userId, refreshHash: hashToken(secret), expiresAt: new Date(Date.now() + (impersonation ? 60 * 60 * 1000 : TTL)), ...(impersonation && { impersonatedBy: impersonation.adminId, impersonatorSessionId: impersonation.adminSessionId, impersonatedRole: impersonation.role }) });
+    return this.tokens(userId.toString(), session._id.toString(), secret, email, role, impersonation?.adminId.toString());
   }
-  private async tokens(userId: string, sessionId: string, secret: string, email: string | undefined, role: UserRole) {
+  private async tokens(userId: string, sessionId: string, secret: string, email: string | undefined, role: UserRole, adminId?: string) {
     const accessToken = await this.jwt.signAsync({ sub: userId, sid: sessionId }, { expiresIn: '15m' });
-    return { accessToken, refreshToken: `${sessionId}.${secret}`, tokenType: 'Bearer', expiresIn: 900, user: { id: userId, email, role } };
+    return { accessToken, refreshToken: `${sessionId}.${secret}`, tokenType: 'Bearer', expiresIn: 900, user: { id: userId, email, role }, ...(adminId && { impersonation: { adminId } }) };
+  }
+  private async validImpersonation(session: Session, user: User) {
+    if (!session.impersonatedBy && !session.impersonatorSessionId && !session.impersonatedRole) return true;
+    if (!session.impersonatedBy || !session.impersonatorSessionId || !session.impersonatedRole || user.role !== session.impersonatedRole) return false;
+    const [admin, adminSession] = await Promise.all([
+      this.users.findOne({ _id: session.impersonatedBy, role: 'admin', suspended: { $ne: true } }).lean().exec(),
+      this.sessions.findOne({ _id: session.impersonatorSessionId, userId: session.impersonatedBy, revoked: false, expiresAt: { $gt: new Date() }, impersonatedBy: { $exists: false } }).lean().exec(),
+    ]);
+    return !!admin && !!adminSession;
   }
   async refresh(token: string) {
     const parts = token.split('.');
@@ -56,8 +66,8 @@ export class AuthService {
     const session = await this.sessions.findOneAndUpdate({ _id: parts[0], refreshHash: hashToken(parts[1]), revoked: false, expiresAt: { $gt: new Date() } }, { $set: { refreshHash: hashToken(nextSecret) } }, { new: true }).exec();
     if (!session) throw new UnauthorizedException('Invalid session');
     const user = await this.users.findById(session.userId).exec();
-    if (!user || user.suspended) { await this.sessions.updateOne({ _id: session._id }, { $set: { revoked: true } }); throw new UnauthorizedException('Invalid session'); }
-    return this.tokens(user._id.toString(), session._id.toString(), nextSecret, user.email, user.role);
+    if (!user || user.suspended || !await this.validImpersonation(session, user)) { await this.sessions.updateOne({ _id: session._id }, { $set: { revoked: true } }); throw new UnauthorizedException('Invalid session'); }
+    return this.tokens(user._id.toString(), session._id.toString(), nextSecret, user.email, user.role, session.impersonatedBy?.toString());
   }
   async authenticate(token: string): Promise<Principal> {
     let payload: { sub: string; sid: string };
@@ -68,8 +78,8 @@ export class AuthService {
       const session = await this.sessions.findOne({ _id: payload.sid, userId: payload.sub, revoked: false, expiresAt: { $gt: new Date() } }).exec();
       if (!session) throw new Error('Revoked session');
       const user = await this.users.findById(payload.sub).exec();
-      if (!user || user.suspended) throw new Error('Invalid account');
-      return { id: user._id.toString(), email: user.email, role: user.role, sessionId: payload.sid };
+      if (!user || user.suspended || !await this.validImpersonation(session, user)) throw new Error('Invalid account');
+      return { id: user._id.toString(), email: user.email, role: user.role, sessionId: payload.sid, ...(session.impersonatedBy && { impersonatedBy: session.impersonatedBy.toString(), impersonatorSessionId: session.impersonatorSessionId?.toString() }) };
     } catch (error) {
       if (error instanceof Error && ['Invalid claims', 'Revoked session', 'Invalid account'].includes(error.message)) throw new UnauthorizedException('Invalid or expired session');
       throw error;

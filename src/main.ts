@@ -8,9 +8,9 @@ import { readConfig } from './config';
 
 async function bootstrap() {
   const config = readConfig();
-  const app = await NestFactory.create(AppModule);
+  const app = await NestFactory.create(AppModule, { rawBody: true });
   app.use(helmet());
-  app.enableCors({ origin: config.CORS_ALLOWED_ORIGINS.split(',').map((s) => s.trim()) });
+  app.enableCors({ origin: config.CORS_ALLOWED_ORIGINS.split(',').map((s) => s.trim()), exposedHeaders: ['Retry-After'] });
   app.useGlobalPipes(new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true }));
   app.setGlobalPrefix('api/v1');
   const document = SwaggerModule.createDocument(app, new DocumentBuilder().setTitle('PAHADORA API').setVersion('1').build());

@@ -12,6 +12,7 @@ beforeAll(async () => {
   process.env.MONGODB_URI = `mongodb://127.0.0.1:27018/${dbName}?replicaSet=rs0&directConnection=true`;
   process.env.JWT_ACCESS_SECRET = randomBytes(48).toString('hex');
   process.env.CORS_ALLOWED_ORIGINS = 'http://localhost:3000';
+  process.env.OTP_PROVIDER = 'mock'; process.env.OTP_STATIC_CODE = '123456'; process.env.EMAIL_VERIFICATION_TEST_CODE = '654321';
   const { AppModule } = require('../dist/app.module');
   app = await NestFactory.create(AppModule, { logger: false });
   app.setGlobalPrefix('api/v1');
@@ -29,8 +30,10 @@ test('approved vendor submits a product for admin review without exposing it or 
   const api = request(app.getHttpServer());
   const vendorA = `maker-a-${randomBytes(5).toString('hex')}@example.test`;
   const vendorB = `maker-b-${randomBytes(5).toString('hex')}@example.test`;
-  for (const [address, businessName] of [[vendorA, 'Maker A'], [vendorB, 'Maker B']]) {
-    await api.post('/api/v1/vendor/applications').send({ email: address, password, businessName }).expect(201);
+  for (const [address, businessName, phone] of [[vendorA, 'Maker A', '9876543210'], [vendorB, 'Maker B', '9876543211']]) {
+    await api.post('/api/v1/vendor/request-phone-code').send({ phone }).expect(201);
+    await api.post('/api/v1/vendor/request-email-code').send({ email: address }).expect(201);
+    await api.post('/api/v1/vendor/applications').send({ email: address, password, businessName, phone, code: '123456', emailCode: '654321' }).expect(201);
   }
   const a = (await api.post('/api/v1/auth/login').send({ email: vendorA, password }).expect(201)).body.accessToken;
   const b = (await api.post('/api/v1/auth/login').send({ email: vendorB, password }).expect(201)).body.accessToken;

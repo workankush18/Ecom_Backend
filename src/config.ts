@@ -7,7 +7,13 @@ const schema = z.object({
   MONGODB_URI: z.string().url().refine((v) => v.startsWith('mongodb://') || v.startsWith('mongodb+srv://'), 'Expected MongoDB URI'),
   CORS_ALLOWED_ORIGINS: z.string().min(1),
   JWT_ACCESS_SECRET: z.string().min(32).refine((value) => value !== 'replace-with-at-least-32-random-characters', 'Generate a unique secret'),
-  PAYMENT_PROVIDER: z.enum(['disabled']).default('disabled'),
+  PAYMENT_PROVIDER: z.enum(['disabled', 'razorpay']).default('disabled'),
+  RAZORPAY_KEY_ID: z.string().min(1).optional(),
+  RAZORPAY_KEY_SECRET: z.string().min(1).optional(),
+  RAZORPAY_WEBHOOK_SECRET: z.string().min(1).optional(),
+  CHECKOUT_DELIVERY_FEE_PAISE: z.coerce.number().int().min(0).max(100000000).optional(),
+  CHECKOUT_TAX_MODE: z.enum(['included']).optional(),
+  CHECKOUT_COD_ENABLED: z.enum(['true', 'false']).default('false'),
   SHIPPING_PROVIDER: z.enum(['disabled']).default('disabled'),
   AWS_REGION: z.string().min(1).optional(),
   AWS_S3_BUCKET: z.string().min(1).optional(),
@@ -18,6 +24,7 @@ const schema = z.object({
   SMTP_USER: z.string().min(1).optional(),
   SMTP_PASSWORD: z.string().min(1).optional(),
   SMTP_FROM: z.string().email().optional(),
+  EMAIL_VERIFICATION_TEST_CODE: z.string().regex(/^\d{6}$/).optional(),
   OTP_PROVIDER: z.enum(['disabled', 'mock']).default('disabled'),
   OTP_STATIC_CODE: z.string().regex(/^\d{6}$/).optional(),
   OTP_EXPIRY_SECONDS: z.coerce.number().int().min(30).max(3600).default(300),
@@ -28,8 +35,12 @@ const schema = z.object({
     if (group.some(key => value[key]) && group.some(key => !value[key]))
       ctx.addIssue({ code: 'custom', message: `Configure all of ${group.join(', ')} or leave them all unset` });
   }
+  if (value.PAYMENT_PROVIDER === 'razorpay' && (!value.RAZORPAY_KEY_ID || !value.RAZORPAY_KEY_SECRET || !value.RAZORPAY_WEBHOOK_SECRET))
+    ctx.addIssue({ code: 'custom', message: 'Razorpay requires key ID, key secret and webhook secret' });
   if (value.OTP_PROVIDER === 'mock' && (value.NODE_ENV === 'production' || !value.OTP_STATIC_CODE))
     ctx.addIssue({ code: 'custom', message: 'Mock OTP requires a six-digit code and cannot run in production' });
+  if (value.EMAIL_VERIFICATION_TEST_CODE && value.NODE_ENV !== 'test')
+    ctx.addIssue({ code: 'custom', message: 'Email verification test codes are only available in tests' });
 });
 export type AppConfig = z.infer<typeof schema>;
 export function readConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {

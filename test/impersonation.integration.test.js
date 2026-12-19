@@ -1,0 +1,110 @@
+const { randomBytes, createHash } = require('node:crypto');
+const { NestFactory } = require('@nestjs/core');
+const { ValidationPipe } = require('@nestjs/common');
+const { getConnectionToken } = require('@nestjs/mongoose');
+const request = require('supertest');
+
+jest.setTimeout(30000);
+let app, connection, users, sessions, auth, admin, customer, vendor, adminAuth;
+const dbName = `pahadora_test_${randomBytes(8).toString('hex')}`;
+const bearer = token => `Bearer ${token}`;
+const issue = (target, role, token = adminAuth.accessToken) => request(app.getHttpServer()).post('/api/v1/admin/impersonation').set('Authorization', bearer(token)).send({ userId: String(target._id), role });
+const exchange = (ticket, role) => request(app.getHttpServer()).post('/api/v1/auth/impersonation/exchange').send({ ticket, role });
+beforeAll(async () => {
+  Object.assign(process.env, { NODE_ENV: 'test', MONGODB_URI: `mongodb://127.0.0.1:27018/${dbName}?replicaSet=rs0&directConnection=true`, JWT_ACCESS_SECRET: randomBytes(48).toString('hex'), CORS_ALLOWED_ORIGINS: 'http://localhost:3000', OTP_PROVIDER: 'mock', OTP_STATIC_CODE: '123456' });
+  const { AppModule } = require('../dist/app.module');
+  const { AuthService } = require('../dist/auth/auth');
+  app = await NestFactory.create(AppModule, { logger: false });
+  app.setGlobalPrefix('api/v1');
+  app.useGlobalPipes(new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true }));
+  await app.init();
+  connection = app.get(getConnectionToken()); users = connection.model('User'); sessions = connection.model('Session'); auth = app.get(AuthService);
+  [admin, customer, vendor] = await users.create([{ email: 'admin@test.example', role: 'admin' }, { email: 'customer@test.example', fullName: 'Sample Customer', phone: '+919876543210', role: 'customer' }, { email: 'vendor@test.example', role: 'vendor' }]);
+  adminAuth = await auth.createSession(admin._id, admin.email, admin.role);
+});
+afterAll(async () => { if (app) { if (connection.name === dbName && /^pahadora_test_[a-f0-9]{16}$/.test(dbName)) await connection.dropDatabase(); await app.close(); } });
+
+test('customer listing is admin-only, excludes credentials and other roles, escapes search, paginates', async () => {
+  const c = await auth.createSession(customer._id, customer.email, customer.role);
+  await request(app.getHttpServer()).get('/api/v1/admin/users').expect(401);
+  await request(app.getHttpServer()).get('/api/v1/admin/users').set('Authorization', bearer(c.accessToken)).expect(403);
+  const list = await request(app.getHttpServer()).get('/api/v1/admin/users?search=sample').set('Authorization', bearer(adminAuth.accessToken)).expect(200);
+  expect(list.body.users).toHaveLength(1); expect(list.body.users[0].id).toBe(String(customer._id));
+  expect(JSON.stringify(list.body)).not.toContain('passwordHash');
+  const escaped = await request(app.getHttpServer()).get('/api/v1/admin/users?search=.*').set('Authorization', bearer(adminAuth.accessToken)).expect(200);
+  expect(escaped.body.users).toEqual([]);
+  await users.insertMany(Array.from({ length: 26 }, (_, i) => ({ email: `page${i}@test.example`, role: 'customer' })));
+  const first = await request(app.getHttpServer()).get('/api/v1/admin/users').set('Authorization', bearer(adminAuth.accessToken)).expect(200);
+  expect(first.body.users).toHaveLength(25); expect(first.body.nextCursor).toBeTruthy();
+  const second = await request(app.getHttpServer()).get('/api/v1/admin/users').query({ before: first.body.nextCursor }).set('Authorization', bearer(adminAuth.accessToken)).expect(200);
+  expect(second.body.users).toHaveLength(2); expect(second.body.nextCursor).toBeNull();
+  expect(new Set([...first.body.users, ...second.body.users].map(x => x.id)).size).toBe(27);
+  await request(app.getHttpServer()).get('/api/v1/admin/users?before=bad').set('Authorization', bearer(adminAuth.accessToken)).expect(400);
+});
+
+test('only admins may issue role-bound handoffs to unsuspended non-admin accounts', async () => {
+  const c = await auth.createSession(customer._id, customer.email, customer.role);
+  await issue(customer, 'customer', c.accessToken).expect(403);
+  await issue(admin, 'customer').expect(400);
+  await issue(customer, 'vendor').expect(400);
+  await issue(customer, 'admin').expect(400);
+  await users.updateOne({ _id: customer._id }, { $set: { suspended: true } });
+  await issue(customer, 'customer').expect(400);
+  await users.updateOne({ _id: customer._id }, { $set: { suspended: false } });
+  const result = await issue(vendor, 'vendor').expect(201);
+  expect(result.body.expiresIn).toBe(60);
+  await exchange(result.body.ticket, 'customer').expect(401);
+  const ok = await exchange(result.body.ticket, 'vendor').expect(201);
+  expect(ok.body.user).toMatchObject({ id: String(vendor._id), role: 'vendor' });
+  expect(ok.body.impersonation.adminId).toBe(String(admin._id));
+  await request(app.getHttpServer()).get('/api/v1/admin/users').set('Authorization', bearer(ok.body.accessToken)).expect(403);
+  await exchange(result.body.ticket, 'vendor').expect(401);
+});
+
+test('ticket redemption is atomic, sessions preserve actor and expire after one hour, mutations are audited', async () => {
+  const result = await issue(customer, 'customer').expect(201);
+  const replies = await Promise.all([exchange(result.body.ticket, 'customer'), exchange(result.body.ticket, 'customer')]);
+  expect(replies.map(r => r.status).sort()).toEqual([201, 401]);
+  const tokens = replies.find(r => r.status === 201).body;
+  const me = await request(app.getHttpServer()).get('/api/v1/auth/me').set('Authorization', bearer(tokens.accessToken)).expect(200);
+  expect(me.body).toMatchObject({ id: String(customer._id), role: 'customer', impersonatedBy: String(admin._id) });
+  await request(app.getHttpServer()).post('/api/v1/auth/customer/verify-link-otp?private=not-recorded').set('Authorization', bearer(tokens.accessToken)).send({ country: 'IN', phone: '9876543211', code: '123456' }).expect(403);
+  await request(app.getHttpServer()).post('/api/v1/auth/customer/link-phone').set('Authorization', bearer(tokens.accessToken)).send({ profileToken: 'a'.repeat(43) }).expect(403);
+  const forbidden = await connection.model('ImpersonationAction').findOne({ sessionId: me.body.sessionId, path: '/api/v1/auth/customer/verify-link-otp' }).lean();
+  expect(forbidden.statusCode).toBe(403);
+  expect(JSON.stringify(forbidden)).not.toContain('not-recorded');
+  const session = await sessions.findById(me.body.sessionId).lean();
+  expect(session.impersonatedBy.toString()).toBe(String(admin._id));
+  expect(session.expiresAt.getTime() - Date.now()).toBeGreaterThan(3500000);
+  expect(session.expiresAt.getTime() - Date.now()).toBeLessThanOrEqual(3600000);
+  const rotated = await request(app.getHttpServer()).post('/api/v1/auth/refresh').send({ refreshToken: tokens.refreshToken }).expect(201);
+  expect(rotated.body.impersonation.adminId).toBe(String(admin._id));
+  await request(app.getHttpServer()).post('/api/v1/auth/logout').set('Authorization', bearer(rotated.body.accessToken)).expect(201);
+  const action = await connection.model('ImpersonationAction').findOne({ sessionId: session._id, path: '/api/v1/auth/logout' }).lean();
+  expect(action).toMatchObject({ method: 'POST', path: '/api/v1/auth/logout', statusCode: 201 });
+  expect(String(action.adminId)).toBe(String(admin._id)); expect(String(action.targetId)).toBe(String(customer._id));
+  const audit = await connection.model('ImpersonationAudit').findOne({ impersonatedSessionId: session._id }).lean();
+  expect(audit.redeemedAt).toBeTruthy(); expect(String(audit.adminId)).toBe(String(admin._id));
+});
+
+test('expired tickets, target role changes, suspension and admin logout revoke access', async () => {
+  const old = await issue(customer, 'customer').expect(201);
+  const hash = createHash('sha256').update(old.body.ticket).digest('hex');
+  await connection.model('ImpersonationTicket').updateOne({ tokenHash: hash }, { $set: { expiresAt: new Date(Date.now() - 1000) } });
+  await exchange(old.body.ticket, 'customer').expect(401);
+  const next = await issue(customer, 'customer').expect(201);
+  const tok = (await exchange(next.body.ticket, 'customer').expect(201)).body;
+  await users.updateOne({ _id: customer._id }, { $set: { role: 'admin' } });
+  await request(app.getHttpServer()).get('/api/v1/auth/me').set('Authorization', bearer(tok.accessToken)).expect(401);
+  await request(app.getHttpServer()).post('/api/v1/auth/refresh').send({ refreshToken: tok.refreshToken }).expect(401);
+  await users.updateOne({ _id: customer._id }, { $set: { role: 'customer' } });
+  const beforeSuspend = await issue(customer, 'customer').expect(201);
+  await users.updateOne({ _id: customer._id }, { $set: { suspended: true } });
+  await exchange(beforeSuspend.body.ticket, 'customer').expect(401);
+  await users.updateOne({ _id: customer._id }, { $set: { suspended: false } });
+  const finalTicket = await issue(customer, 'customer').expect(201);
+  const active = (await exchange(finalTicket.body.ticket, 'customer').expect(201)).body;
+  await request(app.getHttpServer()).post('/api/v1/auth/logout').set('Authorization', bearer(adminAuth.accessToken)).expect(201);
+  await request(app.getHttpServer()).get('/api/v1/auth/me').set('Authorization', bearer(active.accessToken)).expect(401);
+  await request(app.getHttpServer()).post('/api/v1/auth/refresh').send({ refreshToken: active.refreshToken }).expect(401);
+});

@@ -58,3 +58,23 @@ test('documents remain private', async () => {
   await api.get(`/api/v1/admin/media/${id}/download`).set('Authorization', `Bearer ${token}`).expect(200);
   await api.patch(`/api/v1/admin/products/${productId}/media`).set('Authorization', `Bearer ${token}`).send({ mediaId: id }).expect(400);
 });
+test('pages through eligible product images without exposing private or other media', async () => {
+  const media = app.get(getConnectionToken()).model('Media');
+  await media.insertMany(Array.from({ length: 25 }, (_, index) => ({ key: `products/paging-${index}.png`, folder: 'products', mime: 'image/png', size: 1, isPublic: true })));
+  await media.create({ key: 'documents/hidden.png', folder: 'documents', mime: 'image/png', size: 1, isPublic: false });
+  await media.create({ key: 'products/private.png', folder: 'products', mime: 'image/png', size: 1, isPublic: false });
+  await media.create({ key: 'products/video.mp4', folder: 'products', mime: 'video/mp4', size: 1, isPublic: true });
+  await api.get('/api/v1/admin/media/product-images').expect(401);
+  await api.get('/api/v1/admin/media/product-images?before=invalid').set('Authorization', `Bearer ${token}`).expect(400);
+  const seen = [];
+  let cursor = null;
+  do {
+    const response = await api.get(`/api/v1/admin/media/product-images${cursor ? `?before=${cursor}` : ''}`).set('Authorization', `Bearer ${token}`).expect(200);
+    expect(response.body.items.length).toBeLessThanOrEqual(12);
+    expect(response.body.items.every(item => item.folder === 'products' && item.isPublic && item.mime === 'image/png')).toBe(true);
+    seen.push(...response.body.items.map(item => item.id));
+    cursor = response.body.nextCursor;
+  } while (cursor);
+  expect(seen).toHaveLength(27);
+  expect(new Set(seen).size).toBe(27);
+});

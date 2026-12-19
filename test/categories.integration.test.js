@@ -53,7 +53,7 @@ test('only administrators can create categories and hierarchy and uniqueness are
   await post({ ...body, extra: true }).expect(400);
 
   const root = (await post(body).expect(201)).body;
-  expect(root).toEqual({ id: expect.any(String), name: body.name, slug: body.slug, parentId: null });
+  expect(root).toEqual({ id: expect.any(String), name: body.name, slug: body.slug, parentId: null, variantOptions: [] });
   const child = (await post({ name: 'Himachali Caps', slug: 'himachali-caps', parentId: root.id }).expect(201)).body;
   expect(child.parentId).toBe(root.id);
   await post({ name: ' wool   clothing ', slug: 'another-slug' }).expect(409);

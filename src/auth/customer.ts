@@ -1,4 +1,4 @@
-import { BadRequestException, Body, ConflictException, Controller, Inject, Injectable, Module, Post, ServiceUnavailableException, UnauthorizedException, UseGuards, Get, Req } from '@nestjs/common';
+import { BadRequestException, Body, ConflictException, Controller, ForbiddenException, Inject, Injectable, Module, Post, ServiceUnavailableException, UnauthorizedException, UseGuards, Get, Req } from '@nestjs/common';
 import { InjectModel, MongooseModule } from '@nestjs/mongoose';
 import { Throttle } from '@nestjs/throttler';
 import { ApiProperty, ApiPropertyOptional, ApiTags } from '@nestjs/swagger';
@@ -111,8 +111,8 @@ class CustomerAuthController {
   constructor(@Inject(CustomerAuthService) private customer: CustomerAuthService, @Inject(AuthService) private auth: AuthService) {}
   @Throttle({ default: { limit: 5, ttl: 60000 } }) @Post('request-otp') request(@Body() dto: PhoneDto) { return this.customer.request(dto); }
   @Throttle({ default: { limit: 10, ttl: 60000 } }) @Post('verify-otp') verify(@Body() dto: VerifyDto) { return this.customer.verify(dto); }
-  @UseGuards(AuthGuard) @Throttle({ default: { limit: 10, ttl: 60000 } }) @Post('verify-link-otp') verifyLink(@Req() req: {user: Principal}, @Body() dto: VerifyDto) { if (req.user.role !== 'customer') throw new UnauthorizedException(); return this.customer.verify(dto, true); }
-  @UseGuards(AuthGuard) @Throttle({ default: { limit: 5, ttl: 60000 } }) @Post('link-phone') link(@Req() req: {user: Principal}, @Body() dto: LinkPhoneDto) { if (req.user.role !== 'customer') throw new UnauthorizedException(); return this.customer.linkPhone(req.user, dto); }
+  @UseGuards(AuthGuard) @Throttle({ default: { limit: 10, ttl: 60000 } }) @Post('verify-link-otp') verifyLink(@Req() req: {user: Principal}, @Body() dto: VerifyDto) { if (req.user.role !== 'customer') throw new UnauthorizedException(); if (req.user.impersonatedBy) throw new ForbiddenException('Phone verification is unavailable during administrator access'); return this.customer.verify(dto, true); }
+  @UseGuards(AuthGuard) @Throttle({ default: { limit: 5, ttl: 60000 } }) @Post('link-phone') link(@Req() req: {user: Principal}, @Body() dto: LinkPhoneDto) { if (req.user.role !== 'customer') throw new UnauthorizedException(); if (req.user.impersonatedBy) throw new ForbiddenException('Phone verification is unavailable during administrator access'); return this.customer.linkPhone(req.user, dto); }
   @Throttle({ default: { limit: 5, ttl: 60000 } }) @Post('complete-profile') complete(@Body() dto: ProfileDto) { return this.customer.complete(dto); }
   @UseGuards(AuthGuard) @Get('me') me(@Req() req: {user: Principal}) { if (req.user.role !== 'customer') throw new UnauthorizedException(); return req.user; }
 }
